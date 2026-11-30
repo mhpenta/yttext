@@ -4,8 +4,10 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/mhpenta/yttext"
+	"github.com/mhpenta/yttext/internal/videoid"
 
 	"github.com/atotto/clipboard"
 )
@@ -42,16 +44,36 @@ func NewCLI() *CLI {
 		fmt.Fprintf(os.Stderr, "\nNote: Remember to put quotes around YouTube URLs to avoid shell interpretation issues\n")
 	}
 
-	flag.Parse()
-
-	if flag.NArg() != 1 {
+	video, err := parseVideoArg(flag.CommandLine, os.Args[1:])
+	if err != nil {
 		flag.Usage()
 		os.Exit(1)
 	}
-
-	cli.VideoURL = flag.Arg(0)
-
+	cli.VideoURL = video
 	return cli
+}
+
+func parseVideoArg(flags *flag.FlagSet, args []string) (string, error) {
+	// A bare ID can start with hyphens. Parse the preceding
+	// options normally, including options with values and an explicit "--".
+	var dashID string
+	if n := len(args); n > 0 {
+		last := args[n-1]
+		name, hasDash := strings.CutPrefix(last, "-")
+		if hasDash && videoid.Valid(last) && flags.Lookup(strings.TrimPrefix(name, "-")) == nil {
+			dashID, args = last, args[:n-1]
+		}
+	}
+	if err := flags.Parse(args); err != nil {
+		return "", err
+	}
+	if dashID != "" && flags.NArg() == 0 {
+		return dashID, nil
+	}
+	if dashID == "" && flags.NArg() == 1 {
+		return flags.Arg(0), nil
+	}
+	return "", fmt.Errorf("expected one video URL or ID")
 }
 
 // Run executes the CLI application
@@ -93,6 +115,9 @@ func (c *CLI) Run() int {
 		}
 	}
 
-	fmt.Print(output)
+	if _, err := os.Stdout.WriteString(output); err != nil {
+		fmt.Fprintf(os.Stderr, "Error writing transcript to stdout: %v\n", err)
+		return 1
+	}
 	return 0
 }

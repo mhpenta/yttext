@@ -11,7 +11,7 @@ A command-line tool and library that extracts transcript text from YouTube video
 ## Installation
 
 ```bash
-go install github.com/mhpenta/yttext/cmd/yttext@latest
+GOTOOLCHAIN=go1.26.11+auto go install github.com/mhpenta/yttext/cmd/yttext@latest
 ```
 
 Or clone and build manually:
@@ -71,7 +71,7 @@ yttext -readable -copy "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
 Note: Always put the YouTube URL in quotes to avoid shell interpretation issues with special characters.
 
-The requested language must have a matching caption track. English (`en`) is
+Language tags match regardless of capitalization. English (`en`) is
 the default. An unavailable language produces an error listing available tracks;
 the tool does not silently select another language or translate captions.
 
@@ -153,7 +153,11 @@ transcript.JSON()                  // pretty JSON
 transcript.Format(yttext.FormatSRT) // generic format selector
 ```
 
-`Readable()` merges segments into paragraphs. To keep captions on separate lines:
+`SRT()` uses the next cue's start time when a duration is missing or zero.
+If there is no later start time on the following cue, it displays the caption for two seconds.
+
+`Readable()` merges segments into paragraphs and counts Unicode code points when wrapping.
+To keep captions on separate lines:
 
 ```go
 transcript.ReadableWithOptions(yttext.ReadableOptions{

@@ -1,6 +1,7 @@
 package yttext
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,7 +17,7 @@ func TestParseTranscriptXMLPreservesLineBreaks(t *testing.T) {
 		"nested formatting": `<transcript><text start="0" dur="2"><b>hello</b><br></br><i>world</i></text></transcript>`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			got, err := New().parseTranscriptXML([]byte(input))
+			got, err := parseTranscriptXML(context.Background(), strings.NewReader(input))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -43,7 +44,7 @@ func TestParseTranscriptXMLRejectsInvalidTiming(t *testing.T) {
 			t.Run(name+"/"+value, func(t *testing.T) {
 				// A valid sibling must not hide the malformed entry.
 				input := `<transcript><text start="0" dur="1">valid</text>` + fmt.Sprintf(template, value) + `</transcript>`
-				got, err := New().parseTranscriptXML([]byte(input))
+				got, err := parseTranscriptXML(context.Background(), strings.NewReader(input))
 				if got != nil || err == nil || !strings.Contains(err.Error(), "timing") {
 					t.Fatalf("got %+v, %v; want timing error", got, err)
 				}
@@ -53,8 +54,7 @@ func TestParseTranscriptXMLRejectsInvalidTiming(t *testing.T) {
 }
 
 func TestParseTranscriptXMLMissingTiming(t *testing.T) {
-	api := New()
-	if _, err := api.parseTranscriptXML([]byte(`<transcript><text dur="1">hello</text></transcript>`)); err == nil {
+	if _, err := parseTranscriptXML(context.Background(), strings.NewReader(`<transcript><text dur="1">hello</text></transcript>`)); err == nil {
 		t.Fatal("accepted caption with missing start time")
 	}
 	// Missing duration is valid and defaults to zero in both supported formats.
@@ -62,10 +62,64 @@ func TestParseTranscriptXMLMissingTiming(t *testing.T) {
 		`<transcript><text start="0">hello</text></transcript>`,
 		`<timedtext><p t="0">hello</p></timedtext>`,
 	} {
-		got, err := api.parseTranscriptXML([]byte(input))
+		got, err := parseTranscriptXML(context.Background(), strings.NewReader(input))
 		if err != nil || len(got) != 1 || got[0].StartTime != 0 || got[0].Duration != 0 {
 			t.Fatalf("missing duration: got %+v, %v", got, err)
 		}
+	}
+}
+
+func TestCaptionMarkupAndLiteralText(t *testing.T) {
+	input := `<transcript><text start="0">&lt;FONT title="a &gt; b"&gt;this is &lt;i&gt;not&lt;/i&gt;&lt;/FONT&gt;&lt;br/&gt;2 &lt; 3 &amp;amp; 4 &gt; 1. Print &amp;lt;i&amp;gt; and &lt;T&gt;.</text></transcript>`
+	got, err := parseTranscriptXML(context.Background(), strings.NewReader(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "this is not\n2 < 3 & 4 > 1. Print <i> and <T>."; got[0].Text != want {
+		t.Fatalf("caption = %q, want %q", got[0].Text, want)
+	}
+}
+
+func TestSRTInfersMissingDuration(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		transcript Transcript
+		want       string
+	}{
+		{"next cue", Transcript{{StartTime: 1}, {StartTime: 4}}, "00:00:04,000"},
+		{"final cue", Transcript{{StartTime: 1}}, "00:00:03,000"},
+		{"same start", Transcript{{StartTime: 1}, {StartTime: 1}}, "00:00:03,000"},
+		{"same rendered millisecond", Transcript{{StartTime: 1}, {StartTime: 1.0001}}, "00:00:03,000"},
+		{"earlier cue", Transcript{{StartTime: 1}, {StartTime: 0.5}}, "00:00:03,000"},
+		{"explicit duration", Transcript{{StartTime: 1, Duration: 1}, {StartTime: 4}}, "00:00:02,000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			timing := strings.Split(tc.transcript.SRT(), "\n")[1]
+			if timing != "00:00:01,000 --> "+tc.want {
+				t.Fatalf("first timing = %s", timing)
+			}
+		})
+	}
+}
+
+func TestReadableWrapsByCodePoint(t *testing.T) {
+	for _, group := range []bool{false, true} {
+		got := (Transcript{{Text: "été été été"}}).ReadableWithOptions(ReadableOptions{MaxLineLength: 7, GroupByParagraph: group})
+		if got != "été été\nété" {
+			t.Errorf("group=%v: got %q", group, got)
+		}
+	}
+}
+
+func BenchmarkReadableLongParagraph(b *testing.B) {
+	transcript := make(Transcript, 4000)
+	for i := range transcript {
+		transcript[i].Text = "a short caption with several words"
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		transcript.Readable()
 	}
 }
 

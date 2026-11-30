@@ -63,6 +63,7 @@ func TestGetTranscriptFetchPipeline(t *testing.T) {
 	})})
 	cases := map[string]func() (Transcript, error){
 		"ID":               func() (Transcript, error) { return api.GetTranscript("dQw4w9WgXcQ", "en") },
+		"language case":    func() (Transcript, error) { return api.GetTranscript("dQw4w9WgXcQ", "EN") },
 		"default language": func() (Transcript, error) { return api.GetTranscript("dQw4w9WgXcQ", "") },
 		"URL":              func() (Transcript, error) { return api.GetTranscriptByURL("https://youtu.be/dQw4w9WgXcQ?t=1", "en") },
 		"context":          func() (Transcript, error) { return api.GetTranscriptContext(context.Background(), "dQw4w9WgXcQ", "en") },
@@ -220,6 +221,36 @@ func TestGetTranscriptCancellationAtEveryStage(t *testing.T) {
 }
 
 type stalledBody struct{ ctx context.Context }
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestGetTranscriptCancellationDuringParsing(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	api := NewWithHTTPClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		resp := fixtureResponse(t, r)
+		if r.URL.Path == "/api/timedtext" {
+			resp.Body = io.NopCloser(io.MultiReader(
+				strings.NewReader(`<transcript><text start="0">first</text><text start="1"><b>`),
+				readerFunc(func(p []byte) (int, error) {
+					cancel()
+					return copy(p, "second</b>"), io.EOF
+				}),
+				readerFunc(func([]byte) (int, error) {
+					t.Fatal("continued reading a caption after cancellation")
+					return 0, io.EOF
+				}),
+			))
+		}
+		return resp, nil
+	})})
+	got, err := api.GetTranscriptContext(ctx, "dQw4w9WgXcQ", "en")
+	if got != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+}
 
 func (b stalledBody) Read([]byte) (int, error) {
 	select {

@@ -23,7 +23,7 @@ func (f *TextFormatter) Format(transcript yttext.Transcript) (string, error) {
 
 // ReadableFormatter formats transcripts in a paragraph-based, reader-friendly format.
 type ReadableFormatter struct {
-	// MaxLineLength controls the maximum length of a line before wrapping.
+	// MaxLineLength is the target width in Unicode code points. Words stay intact.
 	MaxLineLength int
 	// GroupByParagraph determines if text should be merged into paragraphs.
 	// When false, each segment is wrapped separately and separated by a newline.

@@ -1,6 +1,7 @@
 package yttext
 
 import (
+	"context"
 	"strings"
 	"testing"
 )
@@ -15,6 +16,8 @@ func TestExtractVideoID(t *testing.T) {
 		"https://www.youtube.com/embed/Kj9kDBg7b-c":       "Kj9kDBg7b-c",
 		"https://www.youtube.com/shorts/Kj9kDBg7b-c":      "Kj9kDBg7b-c",
 		"https://m.youtube.com/watch?v=Kj9kDBg7b-c":       "Kj9kDBg7b-c",
+		"https://www.youtube.com:443/watch?v=Kj9kDBg7b-c": "Kj9kDBg7b-c",
+		"https://youtu.be:443/Kj9kDBg7b-c":                "Kj9kDBg7b-c",
 	}
 
 	for input, want := range tests {
@@ -29,10 +32,9 @@ func TestExtractVideoID(t *testing.T) {
 }
 
 func TestParseTranscriptXMLTextNodes(t *testing.T) {
-	api := New()
-	xmlData := []byte(`<?xml version="1.0" encoding="utf-8" ?><transcript><text start="0.24" dur="5.2">Bricks &amp; Mini Figs</text><text start="3.04" dur="5.519">created by Reckless Ben</text></transcript>`)
+	xmlData := `<?xml version="1.0" encoding="utf-8" ?><transcript><text start="0.24" dur="5.2">Bricks &amp; Mini Figs</text><text start="3.04" dur="5.519">created by Reckless Ben</text></transcript>`
 
-	transcripts, err := api.parseTranscriptXML(xmlData)
+	transcripts, err := parseTranscriptXML(context.Background(), strings.NewReader(xmlData))
 	if err != nil {
 		t.Fatalf("parseTranscriptXML returned error: %v", err)
 	}
@@ -49,10 +51,9 @@ func TestParseTranscriptXMLTextNodes(t *testing.T) {
 }
 
 func TestParseTranscriptXMLParagraphNodes(t *testing.T) {
-	api := New()
-	xmlData := []byte(`<?xml version="1.0" encoding="utf-8" ?><timedtext format="3"><body><p t="240" d="5200"><s>Bricks</s><s t="320"> and</s><s t="479"> Mini</s><s t="880"> Figs</s></p><p t="3030" d="2410"></p><p t="3040" d="5519"><s>GoFundMe</s><s> for Brian</s></p></body></timedtext>`)
+	xmlData := `<?xml version="1.0" encoding="utf-8" ?><timedtext format="3"><body><p t="240" d="5200"><s>Bricks</s><s t="320"> and</s><s t="479"> Mini</s><s t="880"> Figs</s></p><p t="3030" d="2410"></p><p t="3040" d="5519"><s>GoFundMe</s><s> for Brian</s></p></body></timedtext>`
 
-	transcripts, err := api.parseTranscriptXML(xmlData)
+	transcripts, err := parseTranscriptXML(context.Background(), strings.NewReader(xmlData))
 	if err != nil {
 		t.Fatalf("parseTranscriptXML returned error: %v", err)
 	}

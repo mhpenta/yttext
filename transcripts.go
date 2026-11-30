@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mhpenta/yttext/internal/videoid"
 )
 
 const (
@@ -30,8 +32,9 @@ const (
 var ErrLanguageUnavailable = errors.New("requested transcript language is unavailable")
 
 var (
-	videoIDRegex         = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
 	innertubeAPIKeyRegex = regexp.MustCompile(`"INNERTUBE_API_KEY"\s*:\s*"([a-zA-Z0-9_-]+)"`)
+	captionStyleTag      = regexp.MustCompile(`(?i)</?(?:b|strong|i|em|u|s|strike|del|ins|small|big|mark|sub|sup|font|span)(?:\s+(?:[^<>"']|"[^"]*"|'[^']*')*)?\s*/?>`)
+	captionLineBreak     = regexp.MustCompile(`(?i)<br\s*/?>`)
 )
 
 // Segment represents a single caption/subtitle entry.
@@ -76,7 +79,7 @@ func (api *TranscriptAPI) GetTranscript(videoID string, languageCode string) (Tr
 // applying to the entire fetch, including all HTTP requests and response bodies.
 func (api *TranscriptAPI) GetTranscriptContext(ctx context.Context, videoID string, languageCode string) (Transcript, error) {
 	videoID = strings.TrimSpace(videoID)
-	if !videoIDRegex.MatchString(videoID) {
+	if !videoid.Valid(videoID) {
 		return nil, fmt.Errorf("invalid YouTube video ID: %q", videoID)
 	}
 	if err := ctx.Err(); err != nil {
@@ -117,7 +120,7 @@ func (api *TranscriptAPI) GetTranscriptsByURL(videoURL string, languageCode stri
 // extractVideoID extracts the video ID from a YouTube URL
 func (api *TranscriptAPI) extractVideoID(videoURL string) (string, error) {
 	videoURL = strings.TrimSpace(videoURL)
-	if videoIDRegex.MatchString(videoURL) {
+	if videoid.Valid(videoURL) {
 		return videoURL, nil
 	}
 
@@ -126,10 +129,10 @@ func (api *TranscriptAPI) extractVideoID(videoURL string) (string, error) {
 		return "", fmt.Errorf("invalid URL: %w", err)
 	}
 
-	host := strings.TrimPrefix(strings.ToLower(u.Host), "www.")
+	host := strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
 	pathParts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
 	if host == "youtu.be" {
-		if id := strings.TrimSpace(pathParts[0]); videoIDRegex.MatchString(id) {
+		if id := strings.TrimSpace(pathParts[0]); videoid.Valid(id) {
 			return id, nil
 		}
 	}
@@ -137,13 +140,13 @@ func (api *TranscriptAPI) extractVideoID(videoURL string) (string, error) {
 	if host == "youtube.com" || strings.HasSuffix(host, ".youtube.com") {
 		q := u.Query()
 		if v := q.Get("v"); v != "" {
-			if videoIDRegex.MatchString(v) {
+			if videoid.Valid(v) {
 				return v, nil
 			}
 			return "", fmt.Errorf("invalid YouTube video ID in URL: %s", v)
 		}
 
-		if len(pathParts) >= 2 && (pathParts[0] == "embed" || pathParts[0] == "shorts" || pathParts[0] == "live") && videoIDRegex.MatchString(pathParts[1]) {
+		if len(pathParts) >= 2 && (pathParts[0] == "embed" || pathParts[0] == "shorts" || pathParts[0] == "live") && videoid.Valid(pathParts[1]) {
 			return pathParts[1], nil
 		}
 	}
@@ -196,7 +199,7 @@ func (api *TranscriptAPI) fetchTranscripts(ctx context.Context, videoID string, 
 		}
 
 		availableLanguages = append(availableLanguages, trackLangCode)
-		if trackLangCode == languageCode {
+		if strings.EqualFold(trackLangCode, languageCode) {
 			targetTrack = trackMap
 			break
 		}
@@ -233,15 +236,7 @@ func (api *TranscriptAPI) fetchTranscripts(ctx context.Context, videoID string, 
 		return nil, fmt.Errorf("failed to fetch transcript (HTTP %d)", resp.StatusCode)
 	}
 
-	xmlData, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read transcript data: %w", err)
-	}
-	if len(bytes.TrimSpace(xmlData)) == 0 {
-		return nil, fmt.Errorf("empty transcript response")
-	}
-
-	return api.parseTranscriptXML(xmlData)
+	return parseTranscriptXML(ctx, resp.Body)
 }
 
 // fetchVideoHTML fetches the video page HTML
@@ -373,11 +368,15 @@ func addTranscriptFormat(rawURL string, format string) (string, error) {
 }
 
 // parseTranscriptXML parses the transcript XML data into transcript structs
-func (api *TranscriptAPI) parseTranscriptXML(xmlData []byte) (Transcript, error) {
-	decoder := xml.NewDecoder(bytes.NewReader(xmlData))
+func parseTranscriptXML(ctx context.Context, r io.Reader) (Transcript, error) {
+	decoder := xml.NewDecoder(r)
 	var transcript Transcript
+	var sawContent bool
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		token, err := decoder.Token()
 		if err == io.EOF {
 			break
@@ -386,6 +385,10 @@ func (api *TranscriptAPI) parseTranscriptXML(xmlData []byte) (Transcript, error)
 			return nil, fmt.Errorf("failed to parse transcript XML: %w", err)
 		}
 
+		if !sawContent {
+			data, isText := token.(xml.CharData)
+			sawContent = !isText || len(bytes.TrimSpace(data)) > 0
+		}
 		startElement, ok := token.(xml.StartElement)
 		if !ok || (startElement.Name.Local != "text" && startElement.Name.Local != "p") {
 			continue
@@ -396,9 +399,13 @@ func (api *TranscriptAPI) parseTranscriptXML(xmlData []byte) (Transcript, error)
 			return nil, fmt.Errorf("invalid transcript timing: %w", err)
 		}
 
-		text, err := readElementText(decoder)
+		text, err := readElementText(ctx, decoder)
 		if err != nil {
 			return nil, err
+		}
+		if strings.Contains(text, "<") {
+			text = captionStyleTag.ReplaceAllString(text, "")
+			text = captionLineBreak.ReplaceAllString(text, "\n")
 		}
 		text = strings.TrimSpace(html.UnescapeString(text))
 		if text == "" {
@@ -415,6 +422,12 @@ func (api *TranscriptAPI) parseTranscriptXML(xmlData []byte) (Transcript, error)
 		transcript = append(transcript, segment)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !sawContent {
+		return nil, fmt.Errorf("empty transcript response")
+	}
 	if len(transcript) == 0 {
 		return nil, fmt.Errorf("failed to parse any transcript entries")
 	}
@@ -470,11 +483,14 @@ func parseTimingAttr(attrs []xml.Attr, name string, divisor float64) (float64, b
 	return 0, false, nil
 }
 
-func readElementText(decoder *xml.Decoder) (string, error) {
+func readElementText(ctx context.Context, decoder *xml.Decoder) (string, error) {
 	var sb strings.Builder
 	depth := 1
 
 	for depth > 0 {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		token, err := decoder.Token()
 		if err != nil {
 			return "", fmt.Errorf("failed to read transcript text: %w", err)

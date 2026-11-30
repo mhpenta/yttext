@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const defaultLineLength = 80
@@ -23,7 +24,7 @@ const (
 
 // ReadableOptions controls readable paragraph formatting.
 type ReadableOptions struct {
-	// MaxLineLength controls the maximum length of a line before wrapping.
+	// MaxLineLength is the target width in Unicode code points. Words stay intact.
 	MaxLineLength int
 	// GroupByParagraph determines if text should be merged into paragraphs.
 	// When false, each segment is wrapped separately and separated by a newline.
@@ -55,27 +56,35 @@ func (t Transcript) ReadableWithOptions(options ReadableOptions) string {
 	}
 
 	var sb strings.Builder
-
-	if options.GroupByParagraph {
-		paragraphs := groupIntoParagraphs(t)
-		for i, paragraph := range paragraphs {
-			if i > 0 {
-				sb.WriteString("\n\n")
-			}
-			sb.WriteString(wrapText(paragraph, options.MaxLineLength))
-		}
-		return sb.String()
-	}
-
+	var previous string
+	width := 0
 	for _, segment := range t {
-		line := wrapText(segment.Text, options.MaxLineLength)
-		if line == "" {
+		caption := strings.TrimSpace(segment.Text)
+		if caption == "" {
 			continue
 		}
-		if sb.Len() > 0 {
+		if previous != "" && (!options.GroupByParagraph || shouldStartNewParagraph(previous, caption)) {
 			sb.WriteByte('\n')
+			if options.GroupByParagraph {
+				sb.WriteByte('\n')
+			}
+			width = 0
 		}
-		sb.WriteString(line)
+		for _, word := range strings.Fields(caption) {
+			wordWidth := utf8.RuneCountInString(word)
+			if width > 0 {
+				if width+1+wordWidth > options.MaxLineLength {
+					sb.WriteByte('\n')
+					width = 0
+				} else {
+					sb.WriteByte(' ')
+					width++
+				}
+			}
+			sb.WriteString(word)
+			width += wordWidth
+		}
+		previous = caption
 	}
 
 	return sb.String()
@@ -104,12 +113,19 @@ func (t Transcript) JSONIndent(prefix string, indent string) (string, error) {
 	return string(jsonData), nil
 }
 
-// SRT formats the transcript as SubRip Text.
+// SRT formats the transcript as SubRip Text. A cue with zero duration ends at
+// the next cue's start, or after two seconds if that boundary is unavailable.
 func (t Transcript) SRT() string {
 	var sb strings.Builder
 	for i, segment := range t {
 		startTime := segment.StartTime
 		endTime := startTime + segment.Duration
+		if segment.Duration == 0 {
+			endTime = startTime + 2
+			if i+1 < len(t) && math.Round(t[i+1].StartTime*1000) > math.Round(startTime*1000) {
+				endTime = t[i+1].StartTime
+			}
+		}
 
 		startFormatted := formatSRTTime(startTime)
 		endFormatted := formatSRTTime(endTime)
@@ -162,67 +178,13 @@ func formatSRTTime(seconds float64) string {
 }
 
 func shouldStartNewParagraph(prevText, currText string) bool {
-	endsWithPunctuation := strings.HasSuffix(strings.TrimSpace(prevText), ".") ||
-		strings.HasSuffix(strings.TrimSpace(prevText), "!") ||
-		strings.HasSuffix(strings.TrimSpace(prevText), "?")
+	endsWithPunctuation := strings.HasSuffix(prevText, ".") ||
+		strings.HasSuffix(prevText, "!") ||
+		strings.HasSuffix(prevText, "?")
 
-	startsWithCapital := len(currText) > 0 && unicode.IsUpper([]rune(currText)[0])
+	first, _ := utf8.DecodeRuneInString(currText)
+	startsWithCapital := unicode.IsUpper(first)
 	containsNotation := strings.Contains(prevText, "[") || strings.Contains(currText, "[")
 
 	return (endsWithPunctuation && startsWithCapital) || containsNotation
-}
-
-func groupIntoParagraphs(transcript Transcript) []string {
-	if len(transcript) == 0 {
-		return []string{}
-	}
-
-	var paragraphs []string
-	currentParagraph := transcript[0].Text
-
-	for i := 1; i < len(transcript); i++ {
-		if shouldStartNewParagraph(transcript[i-1].Text, transcript[i].Text) {
-			paragraphs = append(paragraphs, currentParagraph)
-			currentParagraph = transcript[i].Text
-		} else {
-			if !strings.HasSuffix(currentParagraph, " ") && !strings.HasPrefix(transcript[i].Text, " ") {
-				currentParagraph += " "
-			}
-			currentParagraph += transcript[i].Text
-		}
-	}
-
-	if len(currentParagraph) > 0 {
-		paragraphs = append(paragraphs, currentParagraph)
-	}
-
-	return paragraphs
-}
-
-func wrapText(text string, lineLength int) string {
-	if lineLength <= 0 {
-		return text
-	}
-
-	var sb strings.Builder
-	words := strings.Fields(text)
-
-	if len(words) == 0 {
-		return ""
-	}
-
-	currentLine := words[0]
-
-	for _, word := range words[1:] {
-		if len(currentLine)+1+len(word) > lineLength {
-			sb.WriteString(currentLine + "\n")
-			currentLine = word
-		} else {
-			currentLine += " " + word
-		}
-	}
-
-	sb.WriteString(currentLine)
-
-	return sb.String()
 }
