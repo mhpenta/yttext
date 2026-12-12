@@ -26,6 +26,8 @@ const (
 	innertubeAPIURL        = "https://www.youtube.com/youtubei/v1/player?key=%s"
 	userAgent              = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36"
 	defaultHTTPTimeout     = 30 * time.Second
+	// Text timestamps use time.Duration. Round the limit down to whole seconds.
+	maxTranscriptSeconds = float64(math.MaxInt64 / int64(time.Second))
 )
 
 // ErrLanguageUnavailable indicates that no caption track matches the requested language.
@@ -35,6 +37,7 @@ var (
 	innertubeAPIKeyRegex = regexp.MustCompile(`"INNERTUBE_API_KEY"\s*:\s*"([a-zA-Z0-9_-]+)"`)
 	captionStyleTag      = regexp.MustCompile(`(?i)</?(?:b|strong|i|em|u|s|strike|del|ins|small|big|mark|sub|sup|font|span)(?:\s+(?:[^<>"']|"[^"]*"|'[^']*')*)?\s*/?>`)
 	captionLineBreak     = regexp.MustCompile(`(?i)<br\s*/?>`)
+	captionEntity        = regexp.MustCompile(`&(?:[a-zA-Z][a-zA-Z0-9]*|#[0-9]+|#[xX][0-9a-fA-F]+);`)
 )
 
 // Segment represents a single caption/subtitle entry.
@@ -48,7 +51,7 @@ type Segment struct {
 // Transcript represents the full transcript for a video.
 type Transcript []Segment
 
-// TranscriptAPI provides methods to interact with YouTube transcript APIs
+// TranscriptAPI fetches YouTube transcripts. Its zero value works like New().
 type TranscriptAPI struct {
 	httpClient *http.Client
 }
@@ -67,6 +70,39 @@ func NewWithHTTPClient(client *http.Client) *TranscriptAPI {
 		client = &http.Client{Timeout: defaultHTTPTimeout}
 	}
 	return &TranscriptAPI{httpClient: client}
+}
+
+// net/http includes the full request URL in errors, including signed queries.
+// Keep the original error for errors.Is and errors.As, but omit URLs in logs.
+type requestError struct{ cause error }
+
+func (e *requestError) Unwrap() error { return e.cause }
+
+func (e *requestError) Error() string {
+	cause := e.cause
+	if u, ok := cause.(*url.Error); ok {
+		cause = u.Err
+	}
+	// Redirect and custom transport errors can themselves quote the URL.
+	if msg := cause.Error(); !strings.Contains(msg, "?") {
+		return msg
+	}
+	return "HTTP request failed"
+}
+
+func (api *TranscriptAPI) do(req *http.Request) (*http.Response, error) {
+	req.Header.Set("Accept-Language", "en-US")
+	req.Header.Set("User-Agent", userAgent)
+	client := api.httpClient
+	if client == nil {
+		// Don't mutate the zero value when it is shared between goroutines.
+		client = New().httpClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, &requestError{cause: err}
+	}
+	return resp, nil
 }
 
 // GetTranscript fetches a transcript for a YouTube video ID.
@@ -181,40 +217,7 @@ func (api *TranscriptAPI) fetchTranscripts(ctx context.Context, videoID string, 
 		return nil, fmt.Errorf("no caption tracks found")
 	}
 
-	var targetTrack map[string]interface{}
-	var availableLanguages []string
-	if languageCode == "" {
-		languageCode = "en"
-	}
-
-	for _, track := range captionTracks {
-		trackMap, ok := track.(map[string]interface{})
-		if !ok {
-			continue
-		}
-
-		trackLangCode, ok := trackMap["languageCode"].(string)
-		if !ok {
-			continue
-		}
-
-		availableLanguages = append(availableLanguages, trackLangCode)
-		if strings.EqualFold(trackLangCode, languageCode) {
-			targetTrack = trackMap
-			break
-		}
-	}
-
-	if targetTrack == nil {
-		return nil, fmt.Errorf("%w: %q (available: %s)", ErrLanguageUnavailable, languageCode, strings.Join(availableLanguages, ", "))
-	}
-
-	baseURL, ok := targetTrack["baseUrl"].(string)
-	if !ok {
-		return nil, fmt.Errorf("failed to extract caption track URL")
-	}
-
-	transcriptURL, err := addTranscriptFormat(baseURL, "srv1")
+	transcriptURL, err := selectCaptionURL(captionTracks, languageCode)
 	if err != nil {
 		return nil, err
 	}
@@ -223,10 +226,7 @@ func (api *TranscriptAPI) fetchTranscripts(ctx context.Context, videoID string, 
 	if err != nil {
 		return nil, fmt.Errorf("failed to create transcript request: %w", err)
 	}
-	req.Header.Set("Accept-Language", "en-US")
-	req.Header.Set("User-Agent", userAgent)
-
-	resp, err := api.httpClient.Do(req)
+	resp, err := api.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch transcript XML: %w", err)
 	}
@@ -247,10 +247,7 @@ func (api *TranscriptAPI) fetchVideoHTML(ctx context.Context, videoID string) (s
 		return "", fmt.Errorf("failed to create request: %w", err)
 	}
 
-	req.Header.Set("Accept-Language", "en-US")
-	req.Header.Set("User-Agent", userAgent)
-
-	resp, err := api.httpClient.Do(req)
+	resp, err := api.do(req)
 	if err != nil {
 		return "", fmt.Errorf("failed to fetch video page: %w", err)
 	}
@@ -304,10 +301,7 @@ func (api *TranscriptAPI) fetchInnertubeData(ctx context.Context, videoID string
 		return nil, fmt.Errorf("failed to create Innertube request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept-Language", "en-US")
-	req.Header.Set("User-Agent", userAgent)
-
-	resp, err := api.httpClient.Do(req)
+	resp, err := api.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch Innertube player data: %w", err)
 	}
@@ -355,16 +349,51 @@ func (api *TranscriptAPI) extractCaptionsJSONFromInnertube(data map[string]inter
 	return captionsJSON, nil
 }
 
-func addTranscriptFormat(rawURL string, format string) (string, error) {
-	parsedURL, err := url.Parse(rawURL)
-	if err != nil {
-		return "", fmt.Errorf("invalid caption track URL: %w", err)
+func selectCaptionURL(tracks []any, language string) (string, error) {
+	if language == "" {
+		language = "en"
 	}
+	var available []string
+	matched := false
+	for _, entry := range tracks {
+		track, _ := entry.(map[string]any)
+		code, _ := track["languageCode"].(string)
+		if code == "" {
+			continue
+		}
+		available = append(available, code)
+		if !strings.EqualFold(code, language) {
+			continue
+		}
+		matched = true
+		raw, _ := track["baseUrl"].(string)
+		u, err := url.Parse(raw)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+			continue
+		}
+		q, err := url.ParseQuery(u.RawQuery)
+		if err != nil {
+			continue
+		}
+		q.Set("fmt", "srv1")
+		u.RawQuery = q.Encode()
+		return u.String(), nil
+	}
+	if matched {
+		return "", fmt.Errorf("invalid caption track URL for language %q", language)
+	}
+	return "", fmt.Errorf("%w: %q (available: %s)", ErrLanguageUnavailable, language, strings.Join(available, ", "))
+}
 
-	q := parsedURL.Query()
-	q.Set("fmt", format)
-	parsedURL.RawQuery = q.Encode()
-	return parsedURL.String(), nil
+// XML decoding already handled ordinary ampersands. Only decode complete
+// entities from the additional HTML escaping used by some caption tracks.
+func decodeCaptionEntity(entity string) string {
+	decoded := html.UnescapeString(entity)
+	// UnescapeString can consume just a legacy prefix of an unknown name.
+	if len(decoded) > 1 && strings.HasSuffix(decoded, ";") {
+		return entity
+	}
+	return decoded
 }
 
 // parseTranscriptXML parses the transcript XML data into transcript structs
@@ -407,7 +436,10 @@ func parseTranscriptXML(ctx context.Context, r io.Reader) (Transcript, error) {
 			text = captionStyleTag.ReplaceAllString(text, "")
 			text = captionLineBreak.ReplaceAllString(text, "\n")
 		}
-		text = strings.TrimSpace(html.UnescapeString(text))
+		if strings.Contains(text, "&") {
+			text = captionEntity.ReplaceAllStringFunc(text, decodeCaptionEntity)
+		}
+		text = strings.TrimSpace(text)
 		if text == "" {
 			continue
 		}
@@ -461,6 +493,9 @@ func parseTranscriptTiming(startElement xml.StartElement) (float64, float64, err
 		}
 	}
 
+	if startSeconds+durationSeconds > maxTranscriptSeconds {
+		return 0, 0, fmt.Errorf("caption exceeds the supported timestamp range")
+	}
 	return startSeconds, durationSeconds, nil
 }
 

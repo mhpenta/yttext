@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strings"
 	"testing"
@@ -104,6 +105,39 @@ func TestGetTranscriptUnavailableLanguage(t *testing.T) {
 	}
 }
 
+func TestSelectCaptionURLSkipsMalformedMatches(t *testing.T) {
+	tracks := []any{
+		nil,
+		map[string]any{"languageCode": "fr", "baseUrl": "https://example.com/fr"},
+		map[string]any{"languageCode": "EN"},
+		map[string]any{"languageCode": "en", "baseUrl": "/relative"},
+		map[string]any{"languageCode": "en", "baseUrl": "ftp://example.com/track"},
+		map[string]any{"languageCode": "en", "baseUrl": "https://example.com/?signature=%ZZ"},
+	}
+	if _, err := selectCaptionURL(tracks, "en"); err == nil || errors.Is(err, ErrLanguageUnavailable) || strings.Contains(err.Error(), "signature") {
+		t.Fatalf("malformed track error = %v", err)
+	}
+	tracks = append(tracks, map[string]any{"languageCode": "en", "baseUrl": "https://example.com/en?fmt=json3"})
+	if got, err := selectCaptionURL(tracks, ""); err != nil || got != "https://example.com/en?fmt=srv1" {
+		t.Fatalf("valid fallback track = %q, %v", got, err)
+	}
+}
+
+func TestZeroValueTranscriptAPI(t *testing.T) {
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if _, ok := r.Context().Deadline(); !ok {
+			t.Errorf("no deadline on %s", r.URL.Path)
+		}
+		return fixtureResponse(t, r), nil
+	})
+	var api TranscriptAPI
+	if got, err := api.GetTranscript("dQw4w9WgXcQ", ""); err != nil || len(got) != 1 {
+		t.Fatalf("zero-value client returned %+v, %v", got, err)
+	}
+}
+
 func TestDefaultClientAppliesRequestDeadline(t *testing.T) {
 	for name, api := range map[string]*TranscriptAPI{"New": New(), "nil HTTP client": NewWithHTTPClient(nil)} {
 		t.Run(name, func(t *testing.T) {
@@ -189,10 +223,27 @@ func TestGetTranscriptPreservesTransportErrors(t *testing.T) {
 				}
 				return fixtureResponse(t, r), nil
 			})})
-			if _, err := api.GetTranscript("dQw4w9WgXcQ", "en"); !errors.Is(err, wantErr) {
+			_, err := api.GetTranscript("dQw4w9WgXcQ", "en")
+			var urlErr *url.Error
+			if !errors.Is(err, wantErr) || !errors.As(err, &urlErr) {
 				t.Fatalf("transport error lost: %v", err)
 			}
+			if strings.Contains(err.Error(), "?") || strings.Contains(err.Error(), "test-key") || strings.Contains(err.Error(), "signature") {
+				t.Errorf("request query in diagnostic: %v", err)
+			}
+			if !strings.Contains(err.Error(), wantErr.Error()) {
+				t.Errorf("missing transport diagnostic: %v", err)
+			}
 		})
+	}
+}
+
+func TestTransportEchoingURL(t *testing.T) {
+	api := NewWithHTTPClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, errors.New("could not reach " + r.URL.String())
+	})})
+	if _, err := api.GetTranscript("dQw4w9WgXcQ", "en"); err == nil || strings.Contains(err.Error(), "dQw4w9WgXcQ") {
+		t.Fatalf("unexpected transport diagnostic: %v", err)
 	}
 }
 

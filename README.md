@@ -11,7 +11,7 @@ A command-line tool and library that extracts transcript text from YouTube video
 ## Installation
 
 ```bash
-GOTOOLCHAIN=go1.26.11+auto go install github.com/mhpenta/yttext/cmd/yttext@latest
+GOTOOLCHAIN=go1.26.12+auto go install github.com/mhpenta/yttext/cmd/yttext@latest
 ```
 
 Or clone and build manually:
@@ -42,6 +42,8 @@ Options:
         Language code for transcript (e.g., 'en', 'es', 'fr')
   -readable
         Use readable format (same as --format=readable)
+  -trim-overlaps
+        End overlapping SRT cues at the next later start time
 ```
 
 Examples:
@@ -59,6 +61,9 @@ yttext -format json "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 # SRT format (for subtitle files)
 yttext -format srt "https://www.youtube.com/watch?v=dQw4w9WgXcQ" > subtitles.srt
 
+# Shorten overlapping captions for players that stack subtitles
+yttext -format srt -trim-overlaps Kj9kDBg7b-c > subtitles.srt
+
 # Get transcript in readable paragraph format
 yttext -readable "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
@@ -71,7 +76,7 @@ yttext -readable -copy "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
 Note: Always put the YouTube URL in quotes to avoid shell interpretation issues with special characters.
 
-Language tags match regardless of capitalization. English (`en`) is
+Format names and language tags match regardless of capitalization. English (`en`) is
 the default. An unavailable language produces an error listing available tracks;
 the tool does not silently select another language or translate captions.
 
@@ -105,7 +110,7 @@ JSON output format:
 
 - Extracts transcripts from YouTube videos
 - Displays text with timestamps
-- Works with any public YouTube video that has captions
+- Fetches available caption tracks for accessible public videos
 - Supports both youtube.com and youtu.be URLs
 - Can be used both as a command-line tool and as a library in Go projects
 
@@ -153,8 +158,18 @@ transcript.JSON()                  // pretty JSON
 transcript.Format(yttext.FormatSRT) // generic format selector
 ```
 
-`SRT()` uses the next cue's start time when a duration is missing or zero.
-If there is no later start time on the following cue, it displays the caption for two seconds.
+`SRT()` preserves overlaps by default. When a duration is missing or zero,
+the cue ends at the following cue's start if it is later, or after two seconds
+otherwise. Positive durations get at least one millisecond. Blank lines inside
+captions are removed from SRT output because they separate subtitle blocks.
+
+Use `-format srt -trim-overlaps` or the equivalent library option to shorten
+overlapping cues to the next strictly later start. Captions that start in the
+same millisecond remain simultaneous. The original transcript is unchanged.
+
+```go
+subtitles := transcript.SRTWithOptions(yttext.SRTOptions{TrimOverlaps: true})
+```
 
 `Readable()` merges segments into paragraphs and counts Unicode code points when wrapping.
 To keep captions on separate lines:
@@ -166,8 +181,9 @@ transcript.ReadableWithOptions(yttext.ReadableOptions{
 })
 ```
 
-`New()` limits each HTTP request, including reading its response body, to 30
-seconds. `GetTranscriptContext` and `GetTranscriptByURLContext` accept a context
+`New()` and the zero value of `TranscriptAPI` limit each HTTP request, including
+reading its response body, to 30 seconds. `GetTranscriptContext` and
+`GetTranscriptByURLContext` accept a context
 for cancellation or a deadline across the entire fetch. `GetTranscript` and
 `GetTranscriptByURL` use a background context.
 
@@ -176,6 +192,8 @@ transport, proxy, or cookie jar. A supplied client is used without modification,
 including its timeout (zero disables the client timeout); passing `nil` uses the
 default client settings. Underlying errors are wrapped, so `errors.Is` and
 `errors.As` can identify cancellation, timeouts, and other transport errors.
+Printed request errors omit URL queries. The underlying `*url.Error` can still
+contain a signed URL, so avoid logging it directly.
 Use `errors.Is(err, yttext.ErrLanguageUnavailable)` to detect a missing language.
 
 ## Comparison with youtube-transcript-api (Python)

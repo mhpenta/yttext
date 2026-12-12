@@ -6,6 +6,26 @@ import (
 	"github.com/mhpenta/yttext"
 )
 
+func TestNewFormatterMatchesTranscriptFormat(t *testing.T) {
+	transcript := yttext.Transcript{{Text: "hello", Duration: 2}}
+	for _, name := range []string{"TeXt", "JSON", "SrT", "READABLE", "unsupported"} {
+		want, wantErr := transcript.Format(yttext.Format(name))
+		formatter, err := NewFormatter(name)
+		if wantErr != nil {
+			if err == nil || err.Error() != wantErr.Error() {
+				t.Errorf("%q: got %v, want %v", name, err, wantErr)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := formatter.Format(transcript); err != nil || got != want {
+			t.Errorf("%q: got %q, %v, want %q", name, got, err, want)
+		}
+	}
+}
+
 func TestReadableFormatterParagraphOption(t *testing.T) {
 	transcript := yttext.Transcript{{Text: "Hello"}, {Text: "world."}}
 	for _, tc := range []struct {

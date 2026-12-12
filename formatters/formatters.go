@@ -1,10 +1,6 @@
 package formatters
 
-import (
-	"fmt"
-
-	"github.com/mhpenta/yttext"
-)
+import "github.com/mhpenta/yttext"
 
 const defaultLineLength = 80
 
@@ -57,18 +53,23 @@ func (f *JSONFormatter) Format(transcript yttext.Transcript) (string, error) {
 }
 
 // SRTFormatter formats transcripts in SubRip Text (SRT) format.
-type SRTFormatter struct{}
+type SRTFormatter struct {
+	// TrimOverlaps caps cues at the next strictly later start time.
+	TrimOverlaps bool
+}
 
 // Format implements the Formatter interface for SRTFormatter.
 func (f *SRTFormatter) Format(transcript yttext.Transcript) (string, error) {
-	return transcript.SRT(), nil
+	return transcript.SRTWithOptions(yttext.SRTOptions{TrimOverlaps: f.TrimOverlaps}), nil
 }
 
 // NewFormatter creates a formatter based on the specified format type.
 func NewFormatter(formatType string) (Formatter, error) {
-	switch yttext.Format(formatType) {
-	case yttext.FormatText:
-		return &TextFormatter{}, nil
+	format, err := yttext.ParseFormat(formatType)
+	if err != nil {
+		return nil, err
+	}
+	switch format {
 	case yttext.FormatJSON:
 		return &JSONFormatter{Pretty: true}, nil
 	case yttext.FormatSRT:
@@ -79,6 +80,6 @@ func NewFormatter(formatType string) (Formatter, error) {
 			GroupByParagraph: true,
 		}, nil
 	default:
-		return nil, fmt.Errorf("unknown format type: %s", formatType)
+		return &TextFormatter{}, nil
 	}
 }

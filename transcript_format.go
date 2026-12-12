@@ -22,6 +22,17 @@ const (
 	FormatReadable Format = "readable"
 )
 
+// ParseFormat validates a format name and returns its canonical lowercase form.
+func ParseFormat(name string) (Format, error) {
+	format := Format(strings.ToLower(name))
+	switch format {
+	case FormatText, FormatJSON, FormatSRT, FormatReadable:
+		return format, nil
+	default:
+		return "", fmt.Errorf("unknown format type: %s", name)
+	}
+}
+
 // ReadableOptions controls readable paragraph formatting.
 type ReadableOptions struct {
 	// MaxLineLength is the target width in Unicode code points. Words stay intact.
@@ -113,35 +124,82 @@ func (t Transcript) JSONIndent(prefix string, indent string) (string, error) {
 	return string(jsonData), nil
 }
 
-// SRT formats the transcript as SubRip Text. A cue with zero duration ends at
-// the next cue's start, or after two seconds if that boundary is unavailable.
+// SRTOptions controls SubRip subtitle formatting.
+type SRTOptions struct {
+	// TrimOverlaps caps cues at the next strictly later start time.
+	// Cues starting in the same millisecond remain simultaneous.
+	TrimOverlaps bool
+}
+
+// SRT formats the transcript as SubRip Text, preserving overlapping cues.
+// A cue with zero duration ends at the following cue's start if later,
+// or after two seconds otherwise.
 func (t Transcript) SRT() string {
+	return t.SRTWithOptions(SRTOptions{})
+}
+
+// SRTWithOptions formats subtitles without changing the source segments.
+func (t Transcript) SRTWithOptions(options SRTOptions) string {
 	var sb strings.Builder
+	var later []int
+	if options.TrimOverlaps {
+		later = t.nextLaterCues()
+	}
 	for i, segment := range t {
-		startTime := segment.StartTime
-		endTime := startTime + segment.Duration
+		start := milliseconds(segment.StartTime)
+		end := milliseconds(segment.StartTime + segment.Duration)
 		if segment.Duration == 0 {
-			endTime = startTime + 2
-			if i+1 < len(t) && math.Round(t[i+1].StartTime*1000) > math.Round(startTime*1000) {
-				endTime = t[i+1].StartTime
+			end = start + 2000
+			if i+1 < len(t) {
+				if next := milliseconds(t[i+1].StartTime); next > start {
+					end = next
+				}
 			}
+		} else if end <= start {
+			end = start + 1
+		}
+		if options.TrimOverlaps && later[i] < len(t) {
+			end = min(end, milliseconds(t[later[i]].StartTime))
 		}
 
-		startFormatted := formatSRTTime(startTime)
-		endFormatted := formatSRTTime(endTime)
-
-		sb.WriteString(fmt.Sprintf("%d\n", i+1))
-		sb.WriteString(fmt.Sprintf("%s --> %s\n", startFormatted, endFormatted))
-		sb.WriteString(fmt.Sprintf("%s\n\n", segment.Text))
+		fmt.Fprintf(&sb, "%d\n%s --> %s\n", i+1, formatSRTTime(start), formatSRTTime(end))
+		// Blank lines delimit SubRip cues, so skip them within the text.
+		text := strings.ReplaceAll(segment.Text, "\r", "\n")
+		for text != "" {
+			var line string
+			line, text, _ = strings.Cut(text, "\n")
+			if strings.TrimSpace(line) != "" {
+				sb.WriteString(line)
+				sb.WriteByte('\n')
+			}
+		}
+		sb.WriteByte('\n')
 	}
 	return sb.String()
 }
 
+// nextLaterCues finds the first later start after each cue, or len(t).
+// Walking backwards lets us skip entire runs of tied or out-of-order cues.
+func (t Transcript) nextLaterCues() []int {
+	next := make([]int, len(t))
+	for i := len(t) - 1; i >= 0; i-- {
+		start := milliseconds(t[i].StartTime)
+		j := i + 1
+		for j < len(t) && milliseconds(t[j].StartTime) <= start {
+			j = next[j]
+		}
+		next[i] = j
+	}
+	return next
+}
+
 // Format formats the transcript using one of the built-in formats.
 func (t Transcript) Format(format Format) (string, error) {
-	switch Format(strings.ToLower(string(format))) {
-	case FormatText:
-		return t.Text(), nil
+	format, err := ParseFormat(string(format))
+	if err != nil {
+		return "", err
+	}
+	switch format {
 	case FormatJSON:
 		return t.JSON()
 	case FormatSRT:
@@ -149,7 +207,7 @@ func (t Transcript) Format(format Format) (string, error) {
 	case FormatReadable:
 		return t.Readable(), nil
 	default:
-		return "", fmt.Errorf("unknown format type: %s", format)
+		return t.Text(), nil
 	}
 }
 
@@ -166,9 +224,12 @@ func formatTime(seconds float64) string {
 	return fmt.Sprintf("%d:%02d", m, s)
 }
 
+func milliseconds(seconds float64) int64 {
+	return int64(math.Round(seconds * 1000))
+}
+
 // formatSRTTime formats time in SRT format (HH:MM:SS,mmm).
-func formatSRTTime(seconds float64) string {
-	totalMs := int(math.Round(seconds * 1000))
+func formatSRTTime(totalMs int64) string {
 	h := totalMs / (60 * 60 * 1000)
 	m := (totalMs / (60 * 1000)) % 60
 	s := (totalMs / 1000) % 60
